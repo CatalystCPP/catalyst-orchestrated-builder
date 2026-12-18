@@ -7,6 +7,7 @@
 #include "cob/builder.hpp"
 #include "cob/file_handle.hpp"
 #include "cob/utility.hpp"
+#include "cob/utils.hpp"
 
 #include <iostream>
 #include <memory>
@@ -101,17 +102,6 @@ Result<void> parseStep(const std::string_view line, COBBuilder &builder) {
 } // namespace
 
 Result<void> parse(COBBuilder &builder, const std::filesystem::path &path) {
-#if FF_cob__binary == 1
-    if (std::filesystem::exists(".catalyst.bin") &&
-        std::filesystem::last_write_time(".catalyst.bin") > std::filesystem::last_write_time(path)) {
-        if (auto res = parseBin(builder); !res) {
-            std::println(std::cerr, "Failed to parse binary (.catalyst.bin): {}", res.error());
-            std::println("Falling back to configuration.", res.error());
-        } else {
-            return {};
-        }
-    }
-#endif
     std::string_view content;
     try {
         auto file = std::make_shared<MappedFile>(path);
@@ -121,6 +111,18 @@ Result<void> parse(COBBuilder &builder, const std::filesystem::path &path) {
         return std::unexpected(err.what());
     }
 
+#if FF_cob__binary == 1
+    builder.manifest_hash = rapid_hash(content);
+    if (std::filesystem::exists(".catalyst.bin") &&
+        std::filesystem::last_write_time(".catalyst.bin") > std::filesystem::last_write_time(path)) {
+        if (auto res = tryLoadBin(builder); !res) {
+            std::println(std::cerr, "Failed to parse binary (.catalyst.bin): {}", res.error());
+            std::println("Falling back to configuration.");
+        } else if (*res) {
+            return {};
+        }
+    }
+#endif
     size_t start = 0;
     while (start < content.size()) {
         size_t end = content.find('\n', start);

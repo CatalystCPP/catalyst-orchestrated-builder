@@ -4,7 +4,6 @@
 #include "cob/graph.hpp"
 
 #include "cob/build_step.hpp"
-#include "cob/file_handle.hpp"
 #include "cob/utility.hpp"
 
 #include <algorithm>
@@ -15,6 +14,7 @@
 #include <cstring>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -181,22 +181,31 @@ std::string_view decodeDepfileToken(BuildGraph &graph, std::string_view token, b
  *
  * Handles LF/CRLF continuations and Make-quoted spaces, tabs, hashes, and dollars.
  * Later rules (including -MP phony targets) are not prerequisites of this output.
- * Ordinary tokens reference the mapping; decoded tokens are owned by the graph.
+ * Ordinary tokens reference a snapshot owned by the graph.
  *
- * @param graph The build graph (used to keep the memory mapped file alive).
+ * @param graph The build graph (owns the depfile snapshot).
  * @param path The path to the dependency file.
  * @param callback A callable that accepts a std::string_view for each dependency.
  */
-void parseDepfile(BuildGraph &graph, const std::filesystem::path &path, auto callback) {
+Result<void> parseDepfile(BuildGraph &graph, const std::filesystem::path &path, auto callback) {
     if (!fs::exists(path)) {
-        return;
+        return {};
     }
-    auto map = std::make_shared<MappedUnfaultedFile>(path);
-    graph.addResource(map);
-    std::string_view content = map->content();
+    // Compilers can truncate the same inode during execution. Even a private
+    // mapping can fault when a retained path lies beyond the new EOF.
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    const std::streamoff size = file.tellg();
+    if (size < 0)
+        return std::unexpected("Cannot open depfile: " + path.string());
+    auto snapshot = std::make_shared<std::string>(static_cast<size_t>(size), '\0');
+    file.seekg(0);
+    if (!file.read(snapshot->data(), size))
+        return std::unexpected("Cannot read depfile: " + path.string());
+    graph.addResource(snapshot);
+    std::string_view content = *snapshot;
 
     if (content.empty())
-        return;
+        return {};
 
     const char *ptr = content.data();
     const char *end = ptr + content.size();
@@ -205,7 +214,7 @@ void parseDepfile(BuildGraph &graph, const std::filesystem::path &path, auto cal
     const char *target_start = ptr;
     while (ptr < end) {
         if (*ptr == '\n' || *ptr == '\r' || *ptr == '#') {
-            return;
+            return {};
         }
         if (*ptr == '\\' && ptr + 1 < end) {
             ++ptr;
@@ -241,6 +250,7 @@ void parseDepfile(BuildGraph &graph, const std::filesystem::path &path, auto cal
             callback(decodeDepfileToken(graph, token, needs_decode));
         }
     }
+    return {};
 }
 } // namespace
 
@@ -290,7 +300,8 @@ Result<size_t> BuildGraph::addStep(BuildStep step) {
             step.depfile_inputs.emplace_back(this->nodes_m[in_id].path);
         };
         const fs::path depfile_path = std::format("{}.d", live_step.output);
-        parseDepfile(*this, depfile_path, depfile_parse_callback);
+        if (auto result = parseDepfile(*this, depfile_path, depfile_parse_callback); !result)
+            return std::unexpected(result.error());
     } else if (live_step.tool == "ld" || live_step.tool == "sld" || live_step.tool == "ar") {
         // TODO: parse .rsp file
     }

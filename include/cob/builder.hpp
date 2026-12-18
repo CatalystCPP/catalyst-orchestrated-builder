@@ -7,6 +7,7 @@
 
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <ranges>
 #include <string>
 #include <string_view>
@@ -83,6 +84,8 @@ public:
 
     friend Result<void> parse(COBBuilder &, const std::filesystem::path &);
     friend class Executor;
+    friend Result<bool> tryLoadBin(COBBuilder &);
+    friend Result<void> emitBin(COBBuilder &);
 
 private:
     template <typename Return_T> [[nodiscard]] Return_T getDefinitionOf(std::string_view key) const {
@@ -120,6 +123,7 @@ private:
         return archiver_vec;
     }
 
+    std::optional<uint64_t> manifest_hash;
     BuildGraph m_graph;
     Definitions m_definitions;
 };

@@ -763,6 +763,7 @@ struct Executor::ExecuteContext {
     const std::vector<std::string> ldlibs_vec;
     catalyst::BuildGraph build_graph;
     std::atomic<bool> error_occurred{false};
+    std::atomic<bool> compiled{false};
     std::atomic<bool> hashes_changed{false}; ///< Whether the graph differs from the loaded cache.
 
     ExecuteContext(size_t node_count,
@@ -1044,6 +1045,15 @@ int Executor::processStep(size_t node_idx, ExecuteContext &ctx, NodeTimes &node_
             printMessage(step, ctx, is_tty);
             if (config.dry_run)
                 return 0;
+
+            // Invalidate before the first compiler runs so an interrupted or
+            // partially failed build cannot reuse the old dependency list.
+            if ((step.tool == "cc" || step.tool == "cxx") && !ctx.compiled.exchange(true, std::memory_order_relaxed)) {
+                std::error_code ec;
+                std::filesystem::remove(".catalyst.bin", ec);
+                if (ec)
+                    std::println(stderr, "Warning: Cannot invalidate .catalyst.bin: {}", ec.message());
+            }
 
             if (step.tool == "ld") {
                 args = buildCommandArgs(step, false, tf);
@@ -1509,10 +1519,28 @@ Result<void> Executor::execute() {
         }
     }
 
-    // Command hashes are the only graph state a build changes, so a no-op leaves the cache as it is.
-    if (!config.dry_run && ctx.hashes_changed.load(std::memory_order_relaxed)) {
+    // A compiler can change its dependency list even with identical arguments.
+    // Recreate edges from the new depfiles, keeping the original graph alive through serialization
+    // because the manifest fields and definitions still borrow its storage.
+    const bool compiled = ctx.compiled.load(std::memory_order_relaxed);
+    if (!config.dry_run && (compiled || ctx.hashes_changed.load(std::memory_order_relaxed))) {
         builder.m_graph = std::move(ctx.build_graph);
-        if (auto bin_res = emitBin(builder); !bin_res) {
+        COBBuilder refreshed;
+        if (compiled) {
+            refreshed.manifest_hash = builder.manifest_hash;
+            refreshed.m_definitions = builder.m_definitions;
+            for (const auto &step : builder.graph().steps()) {
+                BuildStep fresh{};
+                fresh.tool = step.tool;
+                fresh.inputs = step.inputs;
+                fresh.output = step.output;
+                fresh.extra_flags = step.extra_flags;
+                fresh.command_hash = step.command_hash;
+                if (auto result = refreshed.addStep(std::move(fresh)); !result)
+                    return result;
+            }
+        }
+        if (auto bin_res = emitBin(compiled ? refreshed : builder); !bin_res) {
             std::println(stderr, "Warning: Failed to write .catalyst.bin: {}", bin_res.error());
         }
     }

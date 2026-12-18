@@ -24,6 +24,7 @@
  *      NumNodes        uint64_t
  *      NumSteps        uint64_t
  *      StringsSize     uint64_t Size of the string pool at the end of the file.
+ *      ManifestHash    uint64_t Hash of the source manifest bytes.
  *      Checksum        uint64_t Seeded hash of the header with this field zeroed and the serialized payload.
  *
  * Contiguous block of definitions:
@@ -99,9 +100,7 @@ constexpr std::string_view MAGIC = "CATB"
 #elif defined(_WIN32) || defined(_WIN64)
                                    "W"
 #endif
-                                   // Revision 005 invalidates graphs with undecoded depfile paths
-                                   // or phony targets incorrectly stored as prerequisites.
-                                   "005";
+                                   "006";
 
 class StringBuffer {
 public:
@@ -210,6 +209,7 @@ struct BinHeader {
     uint64_t num_nodes;
     uint64_t num_steps;
     uint64_t strings_size;
+    uint64_t manifest_hash;
     uint64_t checksum;
 };
 
@@ -346,6 +346,15 @@ Result<void> writeBinData(const BinHeader &header, std::string_view payload) {
 } // namespace
 
 Result<void> parseBin(COBBuilder &builder) {
+    auto loaded = tryLoadBin(builder);
+    if (!loaded)
+        return std::unexpected(loaded.error());
+    if (!*loaded)
+        return std::unexpected("Cache belongs to a different manifest");
+    return {};
+}
+
+Result<bool> tryLoadBin(COBBuilder &builder) {
     std::shared_ptr<MappedFile> file;
     try {
         file = std::make_shared<MappedFile>(".catalyst.bin");
@@ -482,17 +491,20 @@ Result<void> parseBin(COBBuilder &builder) {
 
     Result<void> result;
     if (result = parse_header(); !result)
-        return result;
+        return std::unexpected(result.error());
+    if (builder.manifest_hash && *builder.manifest_hash != header->manifest_hash)
+        return false;
+    builder.manifest_hash = header->manifest_hash;
     parse_definitions();
     parse_nodes();
     if (result = parse_steps(); !result)
-        return result;
+        return std::unexpected(result.error());
 
     builder.loadGraphData(
         BuildGraph::SerializedData{.nodes = std::move(nodes), .steps = std::move(steps), .index = std::move(index)});
 
     builder.addResource(file);
-    return {};
+    return true;
 }
 
 Result<void> emitBin(COBBuilder &builder) {
@@ -580,6 +592,7 @@ Result<void> emitBin(COBBuilder &builder) {
     std::ignore = payload.release();
     payload.reset(grown);
     std::memcpy(payload.get() + records_size, sb.data().data(), sb.data().size());
+    header.manifest_hash = builder.manifest_hash.value_or(0);
     header.checksum = calculateChecksum(header, {payload.get(), payload_size});
 
     // NOLINTBEGIN(cppcoreguidelines-narrowing-conversions, bugprone-narrowing-conversions)

@@ -18,6 +18,9 @@ namespace catalyst {
  */
 Result<void> parseBin(COBBuilder &builder);
 
+/// Returns false for a valid cache belonging to a different manifest.
+Result<bool> tryLoadBin(COBBuilder &builder);
+
 /**
  * @brief Serializes the current build graph to the binary cache format.
  *

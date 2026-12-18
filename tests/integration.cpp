@@ -6,6 +6,7 @@
 #include "cob/binary.hpp"
 #include "cob/builder.hpp"
 #include "cob/executor.hpp"
+#include "cob/parser.hpp"
 
 #include <algorithm>
 #include <array>
@@ -32,7 +33,9 @@ bool depfileParsingTest() {
         std::vector<std::string_view> expected;
     };
 
+    const std::string large_rule = "out.o: " + std::string(65536, ' ') + "late.h\n";
     const std::vector<DepfileCase> cases = {
+        {"path beyond first page", large_rule, {"late.h"}},
         {"ordinary paths", "out.o: source.c include/header.h\n", {"source.c", "include/header.h"}},
         {"LF continuation", "out.o: source.c \\\n header.h\n", {"source.c", "header.h"}},
         {"CRLF continuation", "out.o: source.c \\\r\n\theader.h\r\n", {"source.c", "header.h"}},
@@ -79,6 +82,8 @@ bool depfileParsingTest() {
         step.tool = "cc";
         step.output = "depfile_test.o";
         auto result = builder.addStep(std::move(step));
+        // Simulate a compiler truncating the same inode before cache emission.
+        std::ofstream("depfile_test.o.d") << "out.o: x\n";
         std::filesystem::remove("depfile_test.o.d");
         if (!result) {
             std::println(std::cerr, "Cannot add depfile test step: {}", result.error());
@@ -98,7 +103,7 @@ bool depfileParsingTest() {
             return false;
         }
 
-        // Views into both mapped and decoded paths must survive a graph move.
+        // Views into both plain and decoded paths must survive a graph move.
         BuildGraph moved_graph = builder.emitGraph();
         const auto &inputs = moved_graph.steps().front().depfile_inputs;
         if (!std::ranges::equal(inputs, test.expected)) {
@@ -122,6 +127,39 @@ bool depfileParsingTest() {
     }
     std::println("Depfile Parsing Test passed ({} cases)!", cases.size());
     return true;
+}
+
+bool cacheRefreshTest() {
+    namespace fs = std::filesystem;
+    std::ofstream("catalyst.build") << "DEF|cc|clang\ncc|refresh.c|refresh.o\n";
+    std::ofstream("other.build") << "DEF|cc|clang\ncc|refresh.c|other.o\n";
+    const auto past = fs::last_write_time("catalyst.build") - std::chrono::hours(1);
+    fs::last_write_time("catalyst.build", past);
+    fs::last_write_time("other.build", past);
+    auto build = [] {
+        COBBuilder builder;
+        return parse(builder, "catalyst.build") && Executor(std::move(builder), ExecutorConfig{}).execute();
+    };
+    for (const auto *header : {"first.h", "second.h"}) {
+        std::ofstream(header) << "#define VALUE 1\n";
+        std::ofstream("refresh.c") << "#include \"" << header << "\"\nint value = VALUE;\n";
+        if (fs::exists("refresh.o"))
+            fs::last_write_time("refresh.o", past);
+        if (!build())
+            return false;
+        COBBuilder cached;
+        if (!parseBin(cached) || cached.graph().steps().size() != 1 ||
+            !std::ranges::equal(cached.graph().steps().front().depfile_inputs,
+                                std::array<std::string_view, 2>{"refresh.c", header}))
+            return false;
+    }
+    COBBuilder other;
+    const bool correct = parse(other, "other.build") && other.graph().steps().size() == 1 &&
+                         other.graph().steps().front().output == "other.o";
+    for (const auto *path : {"catalyst.build", "other.build", "refresh.c", "first.h", "second.h",
+                             "refresh.o", "refresh.o.d", ".catalyst.bin"})
+        fs::remove(path);
+    return correct;
 }
 
 } // namespace
@@ -423,7 +461,7 @@ bool sharedLinkFlagsTest() {
 }
 
 bool integration_test() {
-    if (!catalyst::depfileParsingTest()) {
+    if (!catalyst::depfileParsingTest() || !catalyst::cacheRefreshTest()) {
         return false;
     }
 
